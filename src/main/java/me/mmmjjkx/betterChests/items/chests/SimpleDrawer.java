@@ -18,6 +18,8 @@ import me.mmmjjkx.betterChests.BCGroups;
 import me.mmmjjkx.betterChests.BetterChests;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.TranslatableComponent;
+import me.mrCookieSlime.Slimefun.api.BlockStorage;
+import org.bukkit.Bukkit;
 import org.bukkit.Location;
 import org.bukkit.Material;
 import org.bukkit.NamespacedKey;
@@ -42,7 +44,6 @@ import org.joml.AxisAngle4f;
 import org.joml.Vector3f;
 
 import java.util.*;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 
 @SuppressWarnings("deprecation")
@@ -79,8 +80,19 @@ public class SimpleDrawer extends SlimefunItem implements NotHopperable {
                 Block placed = e.getBlockPlaced();
 
                 Location itemLoc = getLocation(placed.getLocation(), facing);
+                Location loc = placed.getLocation();
 
-                entities.put(e.getBlock().getLocation(), spawnEntity(itemLoc, e.getBlock(), facing));
+                // Displays left at this spot by an earlier drawer would otherwise stay forever
+                removeDisplays(placed, null);
+                entities.put(loc, spawnEntity(itemLoc, placed, facing));
+
+                // Another plugin may still cancel the placement after this handler: then remove the displays again
+                Bukkit.getScheduler().runTask(BetterChests.INSTANCE, () -> {
+                    if (!(BlockStorage.check(loc) instanceof SimpleDrawer)) {
+                        entities.remove(loc);
+                        removeDisplays(loc.getBlock(), null);
+                    }
+                });
             }
         });
 
@@ -245,6 +257,8 @@ public class SimpleDrawer extends SlimefunItem implements NotHopperable {
                     container.item.remove();
                     container.itemName.remove();
                     container.itemCount.remove();
+                    // Also any older duplicate displays of this drawer
+                    removeDisplays(block, null);
                     return;
                 }
 
@@ -257,6 +271,7 @@ public class SimpleDrawer extends SlimefunItem implements NotHopperable {
                 container.item.remove();
                 container.itemName.remove();
                 container.itemCount.remove();
+                removeDisplays(block, null);
             }
         });
     }
@@ -292,62 +307,169 @@ public class SimpleDrawer extends SlimefunItem implements NotHopperable {
             }
             return container;
         } else {
-            AtomicReference<ItemDisplay> itemA = new AtomicReference<>();
-            AtomicReference<TextDisplay> itemNameA = new AtomicReference<>();
-            AtomicReference<TextDisplay> itemCountA = new AtomicReference<>();
-
             if (!block.getChunk().isEntitiesLoaded()) {
                 block.getChunk().load();
             }
 
-            for (Entity e : block.getChunk().getEntities()) {
-                if (!(block.getState() instanceof TileState st)) {
-                    continue;
-                }
+            int ordinal = block.getState() instanceof TileState ts ? PersistentDataAPI.getInt(ts, FACING, 0) : 0;
+            BlockFace storedFace = BlockFace.values()[ordinal];
 
-                if (e instanceof ItemDisplay && PersistentDataAPI.hasString(e, ITEM_ENTITY)) {
-                    UUID itemUUID = UUID.fromString(PersistentDataAPI.getString(e, ITEM_ENTITY, ""));
-                    UUID itemUUIDBlock = UUID.fromString(PersistentDataAPI.getString(st, ITEM_ENTITY, ""));
-                    if (itemUUID.equals(itemUUIDBlock)) {
-                        itemA.set((ItemDisplay) e);
-                    }
-                } else if (e instanceof TextDisplay && PersistentDataAPI.hasString(e, NAME_ENTITY)) {
-                    UUID itemNameUUID = UUID.fromString(PersistentDataAPI.getString(e, NAME_ENTITY, ""));
-                    UUID itemNameUUIDBlock = UUID.fromString(PersistentDataAPI.getString(st, NAME_ENTITY, ""));
-                    if (itemNameUUID.equals(itemNameUUIDBlock)) {
-                        itemNameA.set((TextDisplay) e);
-                    }
-                } else if (e instanceof TextDisplay && PersistentDataAPI.hasString(e, COUNT_ENTITY)) {
-                    UUID countEntityUUID = UUID.fromString(PersistentDataAPI.getString(e, COUNT_ENTITY, ""));
-                    UUID countEntityUUIDBlock = UUID.fromString(PersistentDataAPI.getString(st, COUNT_ENTITY, ""));
-                    if (countEntityUUID.equals(countEntityUUIDBlock)) {
-                        itemCountA.set((TextDisplay) e);
+            // 1. The displays recorded on the block (every drawer placed or clicked with this version)
+            EntityContainer found = null;
+            BlockFace foundFace = storedFace;
+            if (block.getState() instanceof TileState st) {
+                ItemDisplay item = entityOf(st, ITEM_ENTITY, ItemDisplay.class);
+                TextDisplay itemName = entityOf(st, NAME_ENTITY, TextDisplay.class);
+                TextDisplay itemCount = entityOf(st, COUNT_ENTITY, TextDisplay.class);
+                if (item != null && itemName != null && itemCount != null) {
+                    found = new EntityContainer(item, itemName, itemCount);
+                }
+            }
+
+            // 2. Drawers from before this fix were never tagged: take the displays at their exact spots
+            if (found == null) {
+                List<BlockFace> faces = new ArrayList<>(List.of(DRAWER_FACES));
+                faces.remove(storedFace);
+                faces.add(0, storedFace);
+                for (BlockFace face : faces) {
+                    Location[] spots = displayLocations(barrelLoc, face);
+                    ItemDisplay item = displayAt(block, spots[0], ItemDisplay.class);
+                    TextDisplay itemName = displayAt(block, spots[1], TextDisplay.class);
+                    TextDisplay itemCount = displayAt(block, spots[2], TextDisplay.class);
+                    if (item != null && itemName != null && itemCount != null) {
+                        found = new EntityContainer(item, itemName, itemCount);
+                        foundFace = face;
+                        break;
                     }
                 }
             }
 
-            ItemDisplay item = itemA.get();
-            TextDisplay itemName = itemNameA.get();
-            TextDisplay itemCount = itemCountA.get();
-
-            if (item == null || itemName == null || itemCount == null) {
-                if (item != null) item.remove();
-                if (itemName != null) itemName.remove();
-                if (itemCount != null) itemCount.remove();
-
-                int ordinal = block.getState() instanceof TileState ts ? PersistentDataAPI.getInt(ts, FACING, 0) : 0;
-                BlockFace face = BlockFace.values()[ordinal];
-
-                EntityContainer container = spawnEntity(getLocation(barrelLoc, face), block, face);
+            if (found == null) {
+                // Nothing complete to reuse: clear any partial or duplicate displays and start fresh
+                removeDisplays(block, null);
+                EntityContainer container = spawnEntity(getLocation(barrelLoc, storedFace), block, storedFace);
                 entities.put(barrelLoc, container);
                 return container;
             }
 
-            retainItem(block, item, itemName, itemCount);
+            // Remove duplicate displays (from earlier respawns), then remember these ones on the block
+            removeDisplays(block, found);
+            tag(block, found, foundFace);
+            retainItem(block, found.item, found.itemName, found.itemCount);
 
-            EntityContainer container = new EntityContainer(item, itemName, itemCount);
-            entities.put(barrelLoc, container);
-            return container;
+            entities.put(barrelLoc, found);
+            return found;
+        }
+    }
+
+    /** The faces a drawer can show its displays on (player facing when placed). */
+    private static final BlockFace[] DRAWER_FACES = {BlockFace.NORTH, BlockFace.SOUTH, BlockFace.WEST, BlockFace.EAST};
+
+    /** How close (in blocks) a display must be to a drawer spot to count as that drawer's display. */
+    private static final double SPOT_TOLERANCE = 0.0015;
+
+    /** The spots of a drawer's item display, name text and count text when it faces this way. */
+    private static Location[] displayLocations(Location barrelLoc, BlockFace face) {
+        Location item = getLocation(barrelLoc, face);
+        return new Location[] {item, item.clone().add(0, 0.2, 0.001), item.clone().subtract(0, 0.5, -0.001)};
+    }
+
+    private static boolean atSpot(Entity e, Location spot) {
+        Location l = e.getLocation();
+        return Math.abs(l.getX() - spot.getX()) < SPOT_TOLERANCE
+            && Math.abs(l.getY() - spot.getY()) < SPOT_TOLERANCE
+            && Math.abs(l.getZ() - spot.getZ()) < SPOT_TOLERANCE;
+    }
+
+    private static Collection<Entity> displaysAround(Block block) {
+        return block.getWorld().getNearbyEntities(block.getLocation().add(0.5, 0.5, 0.5), 1.5, 1.5, 1.5,
+            e -> e instanceof ItemDisplay || e instanceof TextDisplay);
+    }
+
+    private <T extends Entity> T displayAt(Block block, Location spot, Class<T> type) {
+        for (Entity e : displaysAround(block)) {
+            if (type.isInstance(e) && atSpot(e, spot)) {
+                return type.cast(e);
+            }
+        }
+        return null;
+    }
+
+    private <T extends Entity> T entityOf(TileState state, NamespacedKey key, Class<T> type) {
+        String id = PersistentDataAPI.getString(state, key, "");
+        if (id.isEmpty()) {
+            return null;
+        }
+        try {
+            Entity e = Bukkit.getEntity(UUID.fromString(id));
+            return type.isInstance(e) && e.isValid() ? type.cast(e) : null;
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    /** Whether this display sits at one of the display spots of a drawer at {@code block} (any facing). */
+    private static boolean atAnySpot(Entity e, Block block) {
+        for (BlockFace face : DRAWER_FACES) {
+            for (Location spot : displayLocations(block.getLocation(), face)) {
+                if (atSpot(e, spot)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Removes the displays at this drawer's spots (any facing), except the ones in {@code keep}.
+     */
+    private void removeDisplays(Block block, EntityContainer keep) {
+        for (Entity e : displaysAround(block)) {
+            if (keep != null && (e.equals(keep.item) || e.equals(keep.itemName) || e.equals(keep.itemCount))) {
+                continue;
+            }
+            if (atAnySpot(e, block)) {
+                e.remove();
+            }
+        }
+    }
+
+    /**
+     * Whether this display was left behind by a drawer that no longer exists: it sits exactly at a drawer
+     * display spot of a block that is not a drawer any more. Drawer displays never move, and these spots
+     * (e.g. 1.002 blocks out from the block corner) are specific enough not to hit other plugins' displays.
+     */
+    public static boolean isOrphanDisplay(Entity e) {
+        if (!(e instanceof ItemDisplay || e instanceof TextDisplay)) {
+            return false;
+        }
+        Block base = e.getLocation().getBlock();
+        boolean atDrawerSpot = false;
+        for (int dx = -1; dx <= 1; dx++) {
+            for (int dz = -1; dz <= 1; dz++) {
+                Block candidate = base.getRelative(dx, 0, dz);
+                if (atAnySpot(e, candidate)) {
+                    if (BlockStorage.check(candidate) instanceof SimpleDrawer) {
+                        return false; // belongs to a drawer that is still there
+                    }
+                    atDrawerSpot = true;
+                }
+            }
+        }
+        return atDrawerSpot;
+    }
+
+    /** Records the displays and facing on the drawer block, so they are found again after a restart. */
+    private void tag(Block block, EntityContainer c, BlockFace face) {
+        PersistentDataAPI.setString(c.item, ITEM_ENTITY, c.item.getUniqueId().toString());
+        PersistentDataAPI.setString(c.itemName, NAME_ENTITY, c.itemName.getUniqueId().toString());
+        PersistentDataAPI.setString(c.itemCount, COUNT_ENTITY, c.itemCount.getUniqueId().toString());
+        if (block.getState() instanceof TileState state) {
+            PersistentDataAPI.setString(state, ITEM_ENTITY, c.item.getUniqueId().toString());
+            PersistentDataAPI.setString(state, NAME_ENTITY, c.itemName.getUniqueId().toString());
+            PersistentDataAPI.setString(state, COUNT_ENTITY, c.itemCount.getUniqueId().toString());
+            PersistentDataAPI.setInt(state, FACING, face.ordinal());
+            state.update();
         }
     }
 
@@ -384,15 +506,17 @@ public class SimpleDrawer extends SlimefunItem implements NotHopperable {
             t.setAlignment(TextDisplay.TextAlignment.CENTER);
         });
 
-        PersistentDataAPI.setInt((TileState) block.getState(), FACING, facing.ordinal());
-
         retainItem(block, item, itemName, itemCount);
 
         item.setRotation(rotationYaw, 0);
         itemName.setRotation(rotationYaw, 0);
         itemCount.setRotation(rotationYaw, 0);
 
-        return new EntityContainer(item, itemName, itemCount);
+        // Tag the displays and save them with the facing on the block (before, this only happened on the first
+        // click, and the facing was never saved): otherwise a restart spawns a second set and the first set stays
+        EntityContainer container = new EntityContainer(item, itemName, itemCount);
+        tag(block, container, facing);
+        return container;
     }
 
     private void retainItem(Block block, ItemDisplay item, TextDisplay itemName, TextDisplay itemCount) {
@@ -416,7 +540,7 @@ public class SimpleDrawer extends SlimefunItem implements NotHopperable {
         return new Transformation(new Vector3f(), new AxisAngle4f(), scale, new AxisAngle4f());
     }
 
-    private Location getLocation(Location barrelLoc, BlockFace facing) {
+    private static Location getLocation(Location barrelLoc, BlockFace facing) {
         return switch (facing) {
             case SOUTH -> barrelLoc.clone().add(0.5, 0.5, -0.002);
             case WEST -> barrelLoc.clone().add(1.005, 0.5, 0.5);

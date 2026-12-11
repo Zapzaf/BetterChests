@@ -25,7 +25,10 @@ import org.bukkit.persistence.PersistentDataType;
 import java.text.DecimalFormat;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.regex.Pattern;
+
+import javax.annotation.Nullable;
 
 import static me.mmmjjkx.betterChests.items.chests.ie.IEStorageUnit.*;
 
@@ -411,7 +414,7 @@ public final class IEStorageCache {
 
     private void withdraw(Player p, int withdraw) {
         if (this.material.getMaxStackSize() == 64) {
-            ItemStack remaining = p.getInventory().addItem(createItem(withdraw)).values().toArray(new ItemStack[]{})[0];
+            ItemStack remaining = giveToPlayer(p.getInventory(), createItem(withdraw));
             if (remaining != null) {
                 if (remaining.getAmount() != withdraw) {
                     this.amount += remaining.getAmount() - withdraw;
@@ -426,7 +429,7 @@ public final class IEStorageCache {
         int toWithdraw = withdraw;
         do {
             int amt = Math.min(this.material.getMaxStackSize(), toWithdraw);
-            ItemStack remaining = inv.addItem(createItem(amt)).values().toArray(new ItemStack[]{})[0];
+            ItemStack remaining = giveToPlayer(inv, createItem(amt));
             if (remaining != null) {
                 toWithdraw -= amt - remaining.getAmount();
                 break;
@@ -440,8 +443,18 @@ public final class IEStorageCache {
         }
     }
 
+    /**
+     * Adds the item to the inventory and returns what did not fit, or null when all of it fit
+     * (addItem then returns an empty map).
+     */
+    @Nullable
+    private static ItemStack giveToPlayer(Inventory inventory, ItemStack item) {
+        Map<Integer, ItemStack> leftover = inventory.addItem(item);
+        return leftover.isEmpty() ? null : leftover.values().iterator().next();
+    }
+
     private void withdrawLast(Player p) {
-        if (p.getInventory().addItem(createItem(1)).values().toArray(new ItemStack[]{})[0] == null) {
+        if (giveToPlayer(p.getInventory(), createItem(1)) == null) {
             setEmpty();
         }
     }
